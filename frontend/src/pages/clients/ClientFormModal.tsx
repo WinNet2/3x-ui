@@ -25,8 +25,7 @@ import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { FormProvider, useForm, useWatch, type FieldPath } from 'react-hook-form';
 
-import { deriveWireguardPublicKey, HttpUtil, IntlUtil, RandomUtil, Wireguard } from '@/utils';
-import { delayedDaysFromExpiry, delayedExpiry } from '@/lib/clients/delayed-start';
+import { HttpUtil, IntlUtil, RandomUtil, Wireguard } from '@/utils';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import { generateMtprotoSecret } from '@/lib/xray/inbound-defaults';
 import { isVirtualTunnelProtocol } from '@/lib/xray/protocol-capabilities';
@@ -57,6 +56,8 @@ import { useFail2banStatusQuery, getLimitIpNotice } from '@/api/queries/useFail2
 import ClientRenewalFields from './ClientRenewalFields';
 import { ClientFormSchema, ClientCreateFormSchema, type ClientFormValues } from '@/schemas/client';
 import './ClientFormModal.css';
+
+import { delayedDaysFromExpiry } from '@/lib/clients/delayed-start';
 
 const FLOW_OPTIONS = Object.values(TLS_FLOW_CONTROL);
 const VMESS_SECURITY_OPTIONS = ['auto', 'aes-128-gcm', 'chacha20-poly1305'] as const;
@@ -109,7 +110,6 @@ interface ClientFormModalProps {
   open: boolean;
   mode: Mode;
   client: ClientRecord | null;
-  /** Add mode only: an existing client whose limits and attachments seed the new one. */
   cloneOf?: ClientRecord | null;
   inbounds: InboundOption[];
   attachedExternalLinks?: ExternalLink[];
@@ -391,8 +391,8 @@ export default function ClientFormModal({
     if (!open) return;
 
     if (isEdit && client) {
-      const policies = clientPolicySeed(client, attachedIds);
-      const seedIds = policies.inboundIds;
+      const et = Number(client.expiryTime) || 0;
+      const seedIds = Array.isArray(attachedIds) ? attachedIds : [];
       const attachedWireguardId = seedIds.find((id) => wireguardIds.has(id));
       const attachedAmneziawgId = seedIds.find((id) => amneziawgIds.has(id));
       const wgTunnelIPs =
@@ -406,9 +406,32 @@ export default function ClientFormModal({
         uuid: client.uuid || '',
         password: client.password || '',
         auth: client.auth || '',
-        ...policies,
+        flow: client.flow || '',
+        security:
+          !client.security || client.security === 'none' || client.security === 'zero'
+            ? 'auto'
+            : client.security,
         reverseTag: client.reverse?.tag || '',
+        clientHostRuleIds: [
+          ...new Set(
+            (client.clientHostRuleIds || []).filter((id) => Number.isInteger(id) && id > 0),
+          ),
+        ],
+        totalGB: bytesToGB(client.totalGB || 0),
+        reset: Number(client.reset) || 0,
+        resetDay: Number(client.resetDay) || 0,
+        resetWeekday: Number(client.resetWeekday) || 0,
+        resetMax: Number(client.resetMax) || 0,
+        trafficReset: (client.trafficReset as ClientFormValues['trafficReset']) || 'never',
+        trafficResetDay: Number(client.trafficResetDay) || 1,
+        limitIp: client.limitIp || 0,
+        limitHwid: client.limitHwid || 0,
+        wgDeviceLimit: client.wgDeviceLimit || 5,
         tgId: Number(client.tgId) || 0,
+        group: client.group || '',
+        comment: client.comment || '',
+        enable: !!client.enable,
+        inboundIds: Array.isArray(attachedIds) ? [...attachedIds] : [],
         externalLinks: toExternalLinkRows(attachedExternalLinks),
         wgPrivateKey: client.privateKey || '',
         wgPublicKey: client.publicKey || '',
@@ -416,8 +439,19 @@ export default function ClientFormModal({
         wgAllowedIPs: wgTunnelIPs ?? client.allowedIPs ?? '',
         awgAllowedIPs: awgTunnelIPs ?? client.allowedIPs ?? '',
         awgForwardedPorts: client.forwardedPorts || '',
+        wgKeepAlive: client.keepAlive,
         secret: client.secret || '',
+        adTag: client.adTag || '',
       };
+      if (et < 0) {
+        seed.delayedStart = true;
+        seed.delayedDays = Math.round(et / -86400000);
+        seed.expiryDate = 0;
+      } else {
+        seed.delayedStart = false;
+        seed.delayedDays = 0;
+        seed.expiryDate = et > 0 ? et : 0;
+      }
       methods.reset(seed);
       void loadIps();
       void loadHwids();
@@ -833,10 +867,9 @@ export default function ClientFormModal({
       return;
     }
     const expiryTime = values.delayedStart
-      ? delayedExpiry(Number(values.delayedDays))
+      ? -86400000 * (Number(values.delayedDays) || 0)
       : values.expiryDate || 0;
-    const originalBytes = (isEdit ? client : cloneOf)?.totalGB ?? null;
-    const totalBytes = resolveTotalBytes(originalBytes, values.totalGB);
+    const totalBytes = resolveTotalBytes(client ? (client.totalGB ?? 0) : null, values.totalGB);
     const clientPayload: Record<string, unknown> = {
       email: values.email.trim(),
       subId: values.subId,
@@ -913,7 +946,7 @@ export default function ClientFormModal({
 
     if (showMtproto) {
       const adTag = values.adTag.trim();
-      if (adTag !== '' && !MTPROTO_AD_TAG.test(adTag)) {
+      if (adTag !== '' && !/^[0-9a-fA-F]{32}$/.test(adTag)) {
         messageApi.error(t('pages.inbounds.form.mtgAdTagInvalid'));
         return;
       }
@@ -968,12 +1001,9 @@ export default function ClientFormModal({
         title={isEdit ? t('pages.clients.editClient') : t('pages.clients.addClient')}
         destroyOnHidden
         className="client-form-modal"
-        width={720}
+        classNames={{ body: 'client-form-body' }}
+        width={640}
         zIndex={CLIENT_FORM_MODAL_Z_INDEX}
-        style={{ top: 20 }}
-        styles={{
-          body: { maxHeight: 'calc(100vh - 160px)', overflowY: 'auto', overflowX: 'hidden' },
-        }}
         onCancel={close}
         afterClose={() => setActiveTab('basic')}
         footer={
@@ -1030,7 +1060,7 @@ export default function ClientFormModal({
                   children: (
                     <>
                       <Row gutter={16}>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <Form.Item
                             label={t('pages.clients.email')}
                             required
@@ -1056,7 +1086,7 @@ export default function ClientFormModal({
                             </Space.Compact>
                           </Form.Item>
                         </Col>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <FormField
                             name="totalGB"
                             label={t('pages.clients.totalGB')}
@@ -1066,7 +1096,7 @@ export default function ClientFormModal({
                             <InputNumber min={0} step={1} style={{ width: '100%' }} />
                           </FormField>
                         </Col>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <Form.Item
                             htmlFor={`${uid}-limit-ip`}
                             label={t('pages.clients.limitIp')}
@@ -1107,7 +1137,7 @@ export default function ClientFormModal({
                             </span>
                           </Form.Item>
                         </Col>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <Form.Item
                             htmlFor={`${uid}-limit-hwid`}
                             label={t('pages.clients.limitHwid')}
@@ -1141,7 +1171,7 @@ export default function ClientFormModal({
                           </Form.Item>
                         </Col>
                         {showWireguard && (
-                          <Col xs={24} md={12}>
+                          <Col xs={24} sm={12}>
                             <FormField
                               name="wgDeviceLimit"
                               label={`WireGuard · ${t('pages.clients.wgDevices.limit')}`}
@@ -1166,8 +1196,8 @@ export default function ClientFormModal({
                         )}
                       </Row>
 
-                      <Row gutter={16}>
-                        <Col xs={24} md={12}>
+                      <Row gutter={16} align="bottom">
+                        <Col xs={24} sm={12}>
                           {delayedStart ? (
                             <FormField
                               name="delayedDays"
@@ -1191,8 +1221,9 @@ export default function ClientFormModal({
                             </Form.Item>
                           )}
                         </Col>
-                        <Col xs={12} md={6}>
+                        <Col xs={24} sm={12}>
                           <Form.Item
+                            className="client-form-switch-item"
                             label={t('pages.clients.delayedStart')}
                             htmlFor={`${uid}-delayed-start`}
                           >
@@ -1210,7 +1241,7 @@ export default function ClientFormModal({
                       </Row>
 
                       <Row gutter={16}>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <FormField
                             name="trafficReset"
                             label={t('pages.inbounds.periodicTrafficResetTitle')}
@@ -1224,7 +1255,7 @@ export default function ClientFormModal({
                           </FormField>
                         </Col>
                         {trafficReset === 'monthly' && (
-                          <Col xs={24} md={12}>
+                          <Col xs={24} sm={12}>
                             <FormField
                               name="trafficResetDay"
                               label={t('pages.inbounds.periodicTrafficResetDay')}
@@ -1239,18 +1270,18 @@ export default function ClientFormModal({
                       <ClientRenewalFields
                         active={open}
                         delayedStart={delayedStart}
-                        expiryTime={delayedStart ? delayedExpiry(delayedDays) : expiryDate || 0}
+                        expiryTime={delayedStart ? -86400000 * (delayedDays || 0) : expiryDate || 0}
                         resetCount={client?.traffic?.resetCount || 0}
                         setExpiry={(expiry) => methods.setValue('expiryDate', expiry)}
                       />
 
                       <Row gutter={16}>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <FormField name="comment" label={t('pages.clients.comment')}>
                             <Input />
                           </FormField>
                         </Col>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <FormField
                             name="group"
                             label={t('pages.clients.group')}
@@ -1267,7 +1298,7 @@ export default function ClientFormModal({
                       </Row>
 
                       <Row gutter={16}>
-                        <Col xs={24} md={12}>
+                        <Col xs={24} sm={12}>
                           <Form.Item
                             label={t('pages.clients.hostRuleOverride')}
                             htmlFor={`${uid}-host-rule-override`}
@@ -1293,7 +1324,7 @@ export default function ClientFormModal({
                           </Form.Item>
                         </Col>
                         {showReverseTag && (
-                          <Col xs={24} md={12}>
+                          <Col xs={24} sm={12}>
                             <FormField name="reverseTag" label={t('pages.clients.reverseTag')}>
                               <Input placeholder={t('pages.clients.reverseTagPlaceholder')} />
                             </FormField>
@@ -1303,7 +1334,7 @@ export default function ClientFormModal({
 
                       {tgBotEnable && (
                         <Row gutter={16}>
-                          <Col xs={24} md={12}>
+                          <Col xs={24} sm={12}>
                             <FormField
                               name="tgId"
                               label={t('pages.clients.telegramId')}
@@ -1321,6 +1352,7 @@ export default function ClientFormModal({
                       )}
 
                       <Form.Item
+                        className="client-form-inbounds"
                         label={t('pages.clients.attachedInbounds')}
                         required={!isEdit}
                         htmlFor={`${uid}-inbounds`}
@@ -1550,7 +1582,10 @@ export default function ClientFormModal({
                                 onChange={(e) => {
                                   const priv = e.target.value;
                                   methods.setValue('wgPrivateKey', priv);
-                                  methods.setValue('wgPublicKey', deriveWireguardPublicKey(priv));
+                                  methods.setValue(
+                                    'wgPublicKey',
+                                    priv ? Wireguard.generateKeypair(priv).publicKey : '',
+                                  );
                                 }}
                               />
                               <Button
